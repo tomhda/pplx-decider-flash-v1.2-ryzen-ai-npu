@@ -1,0 +1,12 @@
+{
+  "state": "Describe the visible page in the attached screenshot.",
+  "questions": {
+    "search": {"type": "noul", "instructions": "Is there a visible search field?"},
+    "photograph": {"type": "noul", "instructions": "Is a large photograph visible?"},
+    "layout": {
+      "type": "choice",
+      "instructions": "Which layout best describes the page?",
+      "criteria": {"article": "A page dominated by text paragraphs", "form": "A page dominated by input fields", "other": "Another page layout"}
+    }
+  }
+}
