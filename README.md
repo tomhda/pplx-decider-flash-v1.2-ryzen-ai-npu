@@ -49,7 +49,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1
 3. Creates the conversion environment in `.envs\pplx-npu-convert`: Python 3.12.16, CPU PyTorch 2.15.0, torchvision 0.29.2 and `environments/convert.txt`, which includes the PyPI `onnxruntime-genai==0.14.1` model builder.
 4. Writes `configs/local.json`.
 
-`convert.ps1` builds the NPU parts in `parts\`. It takes 24 minutes on the verified machine. See [Conversion](#conversion).
+`convert.ps1` builds the NPU parts in `parts\`. It takes 20 minutes on the verified machine. See [Conversion](#conversion).
 
 | Option of `setup.ps1` | Effect |
 |---|---|
@@ -65,13 +65,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1
 | NPU parts | 2.66 GB |
 | Conversion environment | 1.15 GB |
 
+The repository folder takes up to 19.1 GB while `convert.ps1` runs and 13.1 GB afterwards.
+
 ## Start the server
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\serve.ps1
 ```
 
-`serve.ps1` starts one process in the SDK venv. It loads the language model and the vision encoder, sends a text and an image warm-up, and prints `pplx-decider-flash-v1.2 ready on http://127.0.0.1:8742/v1/decide` 16 seconds after the start. The server listens on 127.0.0.1 only and answers one request at a time. Ctrl-C stops it. The environment variable `PORT` selects another port.
+`serve.ps1` starts one process in the SDK venv. It loads the language model and the vision encoder, sends a text and an image warm-up, and prints `pplx-decider-flash-v1.2 ready on http://127.0.0.1:8742/v1/decide` 16 to 17 seconds after the start. The server listens on 127.0.0.1 only and answers one request at a time. Ctrl-C stops it. The environment variable `PORT` selects another port.
 
 ## Requests
 
@@ -101,7 +103,7 @@ python examples\request.py examples\screen.json --image C:\path\to\screenshot.pn
 "usage": {"input_tokens": 181, "output_tokens": 0, "sequences": 1}
 ```
 
-The answers above are rounded. The request took 0.65 seconds.
+The answers above are rounded. The request took 0.7 seconds.
 
 `examples/request.py` uses only the Python standard library, encodes image files as data URIs and prints the status, time and response.
 
@@ -172,7 +174,6 @@ The test set has 100 screenshots with 12 questions each: 11 public web pages at 
 
 - A joint request at 1280×800 spends 0.61 s in the vision encoder and 2.75 s in the language model; at 1920×1080, 1.78 s and 4.10 s. With one question per request, the vision encoder runs for the first of the 12 requests of a screenshot.
 - The language model takes 0.58 s for 181 tokens, 2.20 s for 1,108, 3.02 s for 1,545, 4.65 s for 2,135 and 11.2 s for 4,087. In an ONNX Runtime profile of the 1,545-token sequence, the CPU attention is about a fifth of the operator time.
-- Creating the `NpuDecider` takes 7.3 s. The first joint request at 1280×800 takes 4.6 s.
 - These measurements use the Default NPU power mode.
 
 | Memory, working set | |
@@ -180,6 +181,8 @@ The test set has 100 screenshots with 12 questions each: 11 public web pages at 
 | NPU, joint requests, highest | 5.65 GiB |
 | NPU, one question per request, highest | 5.40 GiB |
 | Reference, highest | 9.93 GiB |
+
+With parts built by `convert.ps1`, 46 requests of the test set (10 joint requests and 36 with one question) gave the same logits as in the runs above. A second build, from a fresh clone of this repository with a new conversion environment, gave the same responses as the first, to the last digit, for `examples/text.json` and for `examples/screen.json` with a 1280×800 screenshot.
 
 ## Differences from the official implementation
 
@@ -197,12 +200,12 @@ The test set has 100 screenshots with 12 questions each: 11 public web pages at 
 
 | Stage | Time | Highest working set |
 |---|---:|---:|
-| Language model export (int4, blocks of 128, k_quant, no vocabulary head) | 15.6 min | 14.4 GiB |
-| `model_generate --npu --eager`, then noncausal attention | 2.4 min | 5.7 GiB |
+| Language model export (int4, blocks of 128, k_quant, no vocabulary head) | 13.5 min | 13.5 GiB |
+| `model_generate --npu --eager`, then noncausal attention | 1.8 min | 5.7 GiB |
 | Vision weights replaced and read back | 0.2 min | 5.3 GiB |
-| `onnx_utils optimize ... vit`, then copy padding | 1.2 min | 4.1 GiB |
-| First NPU sessions, cache constants removed, sessions reloaded with one text and one image request | 1.2 min | 3.7 GiB |
-| Path check of every file | 3.5 min | |
+| `onnx_utils optimize ... vit`, then copy padding | 0.8 min | 4.1 GiB |
+| First NPU sessions, cache constants removed, sessions reloaded with one text and one image request | 0.9 min | 3.7 GiB |
+| Path check of every file | 2.3 min | |
 
 The script downloads the pinned `vision.onnx` and checks its SHA256. It exports the language model with `exclude_lm_head=true exclude_embeds=true int4_block_size=128 int4_algo_config=k_quant` and converts it with Ryzen AI 1.9.0 `model_generate --npu --eager --extra_options exclude=gqo no_prune_logits max_seq_len=4096`. Its temporary output path contains `qwen3_5`, which selects the matching NPU kernels. The eight `GroupQueryAttention` nodes that stay on the CPU get `causal=0`. The final folders are `language-npu` and `vision-npu`, 2.66 GB in 22 files with a SHA256 manifest.
 
@@ -211,6 +214,8 @@ The script downloads the pinned `vision.onnx` and checks its SHA256. It exports 
 The export runs ONNX Runtime's k_quant in chunks of 16,384 groups of 128 weights. Each group is quantized on its own, so the result is bit-identical to the unchunked function.
 
 The script creates the first NPU session of the language model and of the vision encoder with relative model and cache paths, so the `dd_metastate_*` files that the NPU runtime writes do not hold the path of the machine. `tools/check_paths.py` scans every file, including binary state files and ZIP members, for absolute paths.
+
+Two runs of the script gave 21 files of the same sizes, 15 of them with the same SHA256, among them every weight file and compiled constant file. `language-npu/model.onnx` held the same nodes and initializers, with its value information in another order. The vision cache's description and the four `dd_metastate_*.state` and `.meta` files differ because the NPU runtime writes them differently in every first session.
 
 `-Out` selects another destination folder; the script does not write into an existing folder. `-ConvertPython`, `-RyzenPython`, `-Deployment`, `-ModelPath` and `-VisionSource` replace the values of `configs/local.json`. To serve parts in another folder, run setup with `-PartsPath <folder>`.
 
