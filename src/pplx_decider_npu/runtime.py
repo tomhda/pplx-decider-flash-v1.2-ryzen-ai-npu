@@ -96,8 +96,14 @@ def to_float(v):
     return (u.astype(np.uint32) << 16).view(np.float32).reshape(v.shape())
 
 
-def npu_session(model, threads=8, deployment=None):
+def npu_session(model, threads=8, deployment=None, *, tiled_attention=False):
     model = Path(model).resolve()
+    from .fusion import configure, DESCRIPTOR
+
+    # Standalone language sessions also run during conversion and verification.
+    fused = configure(model)
+    if fused and not model.with_name(DESCRIPTOR).is_file():
+        raise FileNotFoundError(model.with_name(DESCRIPTOR))
     import onnxruntime as ort
 
     global _SESSION_ACTIVE
@@ -120,6 +126,8 @@ def npu_session(model, threads=8, deployment=None):
         if k not in ("provider_options", "custom_ops_library", "log_id")
     }
     config.update(rai)
+    if fused:
+        config["external_data_file"] = DESCRIPTOR
     config["hybrid_opt_max_seq_length"] = "4096"
 
     so.add_provider_for_devices(
@@ -136,10 +144,15 @@ def npu_session(model, threads=8, deployment=None):
         so.add_session_config_entry(k, "0")
     so.add_session_config_entry("dd_cache", "cache")
     so.register_custom_ops_library(str(dll))
+    source = model.name
+    if tiled_attention:
+        from .attention import prepare
+
+        source = prepare(model, so)
     old = Path.cwd()
     try:
         os.chdir(model.parent)
-        session = ort.InferenceSession(model.name, so)
+        session = ort.InferenceSession(source, so)
     finally:
         os.chdir(old)
     _SESSIONS.append(session)

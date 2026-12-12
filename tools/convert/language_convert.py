@@ -15,6 +15,7 @@ def main():
     p = argparse.ArgumentParser()
     for name in ("python", "deployment", "input", "output", "logs"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--partial-fusion", action="store_true")
     a = p.parse_args()
     out = a.output.resolve()
     if not any("qwen3_5" in part.lower() for part in out.parts[-4:]):
@@ -24,7 +25,10 @@ def main():
     env["PATH"] = os.pathsep.join([str(a.python.parent), str(a.deployment), env.get("PATH", "")])
     env["RYZEN_AI_INSTALLATION_PATH"] = str(a.deployment.resolve().parent)
     cmd = [a.python.parent / "model_generate.exe", "--npu", "--eager", "--input", a.input.resolve(),
-           "--output", out, "--extra_options", "exclude=gqo", "no_prune_logits", "max_seq_len=4096", "-v"]
+           "--output", out, "--extra_options", "exclude=gqo", "no_prune_logits", "max_seq_len=4096"]
+    if a.partial_fusion:
+        cmd.append("flexible_fusion")
+    cmd.append("-v")
     with tempfile.TemporaryDirectory(prefix="language-convert-", dir=out.parent) as work:
         run_stage("model_generate", cmd, a.logs, env=env, cwd=work)
     import onnx
@@ -38,6 +42,11 @@ def main():
     if "hidden_states" not in {v.name for v in m.graph.output}:
         raise RuntimeError("hidden_states output missing")
     changed = rewrite(out / "model.onnx")
+    if a.partial_fusion:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+        from pplx_decider_npu.fusion import check_graph
+        if not check_graph(out / "model.onnx"):
+            raise RuntimeError("Ryzen AI did not generate the requested fusion boundaries")
     save_json(a.logs / "language_graph.json", {"ryzenai_ops": dict(rai), "operators": dict(counts),
                                                "bidirectional_attention": changed})
     print(json.dumps({"ryzenai_ops": dict(rai), "bidirectional_attention": changed}), flush=True)

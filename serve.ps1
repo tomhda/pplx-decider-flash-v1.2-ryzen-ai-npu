@@ -1,5 +1,7 @@
 # Start one SDK Python process; Ctrl-C stops its entire process tree.
-param([string]$Config = (Join-Path $PSScriptRoot 'configs\local.json'))
+param([string]$Config = (Join-Path $PSScriptRoot 'configs\local.json'),
+      [string]$PartsPath, [switch]$StandardAttention, [switch]$PartialFusion,
+      [ValidateRange(1, 2097152)][int]$MaxPixels)
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { throw 'Missing configuration; run setup.ps1 first.' }
 $local = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -9,9 +11,11 @@ foreach ($entry in @('ryzen_python', 'deployment', 'model_path')) {
         throw "Missing or invalid $entry; run setup.ps1 first."
     }
 }
-if (-not $local.parts_path) { throw 'Missing parts_path; run convert.ps1.' }
+if (-not $PartsPath) { $PartsPath = $local.parts_path }
+if (-not $PartsPath) { throw 'Missing parts_path; run convert.ps1.' }
+$PartsPath = (Resolve-Path -LiteralPath $PartsPath).ProviderPath
 foreach ($part in @('language-npu\model.onnx', 'vision-npu\replaced.onnx')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $local.parts_path $part) -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $PartsPath $part) -PathType Leaf)) {
         throw "Missing $part; run convert.ps1."
     }
 }
@@ -53,13 +57,23 @@ public static class PplxConsoleStop {
 }
 '@
 }
+$oldAsync = $env:RYZENAI_EP_ASYNC
 try {
-    $arguments = @('-B', '-m', 'pplx_decider_npu.server', '--config', "`"$Config`"", '--port', $portNumber)
+    $arguments = @('-B', '-m', 'pplx_decider_npu.server', '--config', "`"$Config`"", '--port', $portNumber,
+                   '--parts', "`"$PartsPath`"")
+    if ($StandardAttention) { $arguments += '--standard-attention' }
+    if ($PartialFusion) {
+        $env:RYZENAI_EP_ASYNC = '0'
+        $arguments += '--partial-fusion'
+    }
+    if ($PSBoundParameters.ContainsKey('MaxPixels')) { $arguments += @('--max-pixels', $MaxPixels) }
     $child = Start-Process -FilePath $local.ryzen_python -ArgumentList $arguments -NoNewWindow -PassThru
+    $env:RYZENAI_EP_ASYNC = $oldAsync
     [PplxConsoleStop]::Register($child.Id)
     while (-not $child.HasExited) { Start-Sleep -Milliseconds 250 }
     if ($child.ExitCode -ne 0 -and -not [PplxConsoleStop]::WasCancelled) { throw "Server exited ($($child.ExitCode))" }
 } finally {
+    $env:RYZENAI_EP_ASYNC = $oldAsync
     [PplxConsoleStop]::Unregister()
     if ($child -and -not $child.HasExited) { & taskkill.exe /PID $child.Id /T /F 2>&1 | Out-Null }
 }

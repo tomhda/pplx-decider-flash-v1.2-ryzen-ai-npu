@@ -2,7 +2,7 @@
 
 AMD Ryzen AI NPU (XDNA 2) port of [perplexity-ai/pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2), Perplexity's 4B decision model for typed questions (choice, yes/no and score) about text and images. It takes the official request format on Windows, through a Python class with the official `decide` and `logits` methods and through a local HTTP server. The language model and the vision encoder run on the NPU with Ryzen AI Software 1.9.0; the attention of the eight full-attention layers runs on the CPU.
 
-This repository holds the setup, conversion and serving scripts. `setup.ps1` downloads the official model, and `convert.ps1` builds the NPU parts from it and from the vision encoder export in [amd/Qwen3.5_4B_rai_1.9.0_npu](https://huggingface.co/amd/Qwen3.5_4B_rai_1.9.0_npu).
+This repository holds the setup, conversion and serving scripts, plus a Windows x64 CPU attention kernel and its source. `setup.ps1` downloads the official model, and `convert.ps1` builds the NPU parts from it and from the vision encoder export in [amd/Qwen3.5_4B_rai_1.9.0_npu](https://huggingface.co/amd/Qwen3.5_4B_rai_1.9.0_npu).
 
 ## What runs where
 
@@ -10,10 +10,12 @@ This repository holds the setup, conversion and serving scripts. `setup.ps1` dow
 |---|---|---|
 | Request encoding | CPU | The official `Encoder` and `answer` from the checkpoint's `source/src/pplx_decider/protocol.py`: validation, prompt, image preprocessing and question splitting |
 | Vision encoder | NPU and CPU | The first convolution, 24 blocks and merger run as one NPU node with bfp16 weights. Position interpolation and rotary cos/sin run on the CPU. Images are padded to 1,024, 4,096 or 8,192 patches with copies of their own 2×2 patch groups |
-| Language model | NPU and CPU | int4, blocks of 128, k_quant. The NPU runs the projections, MLPs, Gated DeltaNet convolution and linear attention, and most normalizations. The CPU runs the attention of the eight full-attention layers (ONNX Runtime `GroupQueryAttention`, noncausal), the first normalization and the decay calculations. Up to 4,096 tokens per sequence |
+| Language model | NPU and CPU | int4, blocks of 128, k_quant. The NPU runs the projections, MLPs, Gated DeltaNet convolution and linear attention, and most normalizations. The CPU runs the attention of the eight full-attention layers (tiled, noncausal), the first normalization and the decay calculations. Up to 4,096 tokens per sequence |
 | Embeddings and readout | CPU | The official BF16 token embeddings. The official readout (255 × 2,560) in float32 at each `<|fim_suffix|>` marker, then the saved temperature and a softmax over the question's valid options |
 
-Full attention is noncausal over the whole sequence and the Gated DeltaNet layers stay causal, as the checkpoint specifies. Every sequence is one prefill from zero convolution and recurrent state, with no KV cache. The language model graph ends at the final normalization; it has no vocabulary head and no decode branch.
+Full attention is noncausal over the whole sequence and the Gated DeltaNet layers stay causal, as the checkpoint specifies. Every sequence is one prefill from zero convolution and recurrent state, with no KV cache. The language model graph ends at the final normalization and omits the vocabulary head and decode branch.
+
+For full attention, the runtime replaces the eight CPU `GroupQueryAttention` operators in memory. Each worker processes up to 192 query rows against **all** keys and values. The first token can attend to the last. The kernel uses the original rotary tables, FP32 matrix products and softmax, and FP16 outputs. It accepts one unpadded sequence with empty past state. The ONNX files stay unchanged.
 
 The features of the last eight images are kept, keyed by the SHA256 of the pixel values and the patch grid. Several requests about one image run the vision encoder once.
 
@@ -49,7 +51,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1
 3. Creates the conversion environment in `.envs\pplx-npu-convert`: Python 3.12.16, CPU PyTorch 2.15.0, torchvision 0.29.2 and `environments/convert.txt`, which includes the PyPI `onnxruntime-genai==0.14.1` model builder.
 4. Writes `configs/local.json`.
 
-`convert.ps1` builds the NPU parts in `parts\`. It takes 20 minutes on the verified machine. See [Conversion](#conversion).
+`convert.ps1` builds the NPU parts in `parts\`. It takes 20 minutes on the verified machine. See [Conversion](#conversion). Existing standard parts work as they are. The bundled DLL needs no compiler at installation.
 
 | Option of `setup.ps1` | Effect |
 |---|---|
@@ -65,7 +67,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1
 | NPU parts | 2.66 GB |
 | Conversion environment | 1.15 GB |
 
-The repository folder takes up to 19.1 GB while `convert.ps1` runs and 13.1 GB afterwards.
+For a standard build the repository folder takes up to 19.1 GB while `convert.ps1` runs and 13.1 GB afterwards. Allow about 2.1 GB of additional temporary space if you also build the experimental graph. Only 1.56 MB of additional files remain.
 
 ## Start the server
 
@@ -73,7 +75,16 @@ The repository folder takes up to 19.1 GB while `convert.ps1` runs and 13.1 GB a
 powershell -NoProfile -ExecutionPolicy Bypass -File .\serve.ps1
 ```
 
-`serve.ps1` starts one process in the SDK venv. It loads the language model and the vision encoder, sends a text and an image warm-up, and prints `pplx-decider-flash-v1.2 ready on http://127.0.0.1:8742/v1/decide` 16 to 17 seconds after the start. The server listens on 127.0.0.1 only and answers one request at a time. Ctrl-C stops it. The environment variable `PORT` selects another port.
+`serve.ps1` starts one process in the SDK venv. It loads both models, warms them up with text and an image, and prints `pplx-decider-flash-v1.2 ready on http://127.0.0.1:8742/v1/decide`. The server listens on 127.0.0.1 only and answers one request at a time. Ctrl-C stops it. The environment variable `PORT` selects another port.
+
+The default uses tiled CPU attention, the standard NPU graph and the checkpoint's image resolution limit.
+
+| Option of `serve.ps1` | Effect for this process |
+|---|---|
+| `-StandardAttention` | Use ONNX Runtime's original CPU `GroupQueryAttention` without the bundled DLL |
+| `-MaxPixels 1048576` | Lower the limit from 1,638,400 pixels per image. Resizing can change answers, especially for small text |
+| `-PartsPath <folder>` | Select another parts folder |
+| `-PartialFusion` | Select the [experimental language graph](#experimental-partial-fusion). It can silently change results |
 
 ## Requests
 
@@ -133,7 +144,9 @@ logits = decider.logits([request])
 | `max_length` | 4,096 | Tokens per sequence, 1 to 4,096 |
 | `max_pixels` | 1,638,400, as saved in the checkpoint | Pixels per image after resizing, up to 2,097,152 |
 | `cpu_threads` | 8 | Threads of PyTorch and ONNX Runtime |
-| `cache_size` | 8 | Images whose features are kept; 0 keeps none |
+| `cache_size` | 8 | Images whose features are kept. Set to 0 to disable the cache |
+| `tiled_attention` | `True` | Set to `False` for the original CPU attention operator |
+| `partial_fusion` | `False` | Select the experimental graph from the same parts folder |
 
 `decide`, `logits` and `warmup` take and return what the official `Decider` methods do. Invalid requests raise the official `RequestError` and `LengthError`. One process holds the NPU: a second process that creates an `NpuDecider` stops with an error.
 
@@ -149,40 +162,50 @@ An image takes up to 8,192 patches after resizing, which is 2,097,152 pixels. Th
 
 ## Measured
 
-On the verified machine, one request at a time, by calling `NpuDecider.decide` in one process with `KMP_BLOCKTIME=0`, as `serve.ps1` and `examples/decide.py` set it. The reference is the official `Decider` on the CPU with BF16 weights (PyTorch 2.15.0, transformers 5.19.0, 8 threads).
+We measured one `NpuDecider.decide` call at a time with eight CPU threads, `KMP_BLOCKTIME=0`, AC power and the Default NPU power mode. The reference is the official `Decider` on the CPU with BF16 weights (PyTorch 2.15.0, transformers 5.19.0).
 
-The test set has 100 screenshots with 12 questions each: 11 public web pages at 1280×800 and 1920×1080, and 78 office and IT tool screens that are not published. 1,105 of the 1,200 questions have a defined correct answer. Four text requests add 12 questions. A joint request holds the 12 questions of a screenshot; one question per request sends each question alone with the screenshot, which the [official model card](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2#when-to-group-questions) recommends as the default.
+The test uses 11 public pages at each of two sizes and 78 unpublished office and IT tool screens. Each of the 100 screenshots has 12 questions. Of the 1,200 questions, 1,105 have a defined correct answer. Four text requests add 12 questions.
+
+A joint request sends all 12 questions about a screenshot together. We compared the default tiled kernel and the original CPU operator on the same joint requests. Both used the standard NPU graph and the checkpoint's 1,638,400-pixel limit. We warmed up each process, cleared the image cache before each request, and reversed the run order for the second half of each group. Timings include preprocessing and inference and exclude startup and warm-up.
+
+The reference and single-question rows are from earlier measurements. The [model card](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2#when-to-group-questions) recommends sending questions separately by default. For those runs the original CPU attention operator processed one question at a time, reusing image features after the first request for each screenshot.
 
 | Correct answers | 1280×800 | 1920×1080 | Office and IT tools | Total |
 |---|---:|---:|---:|---:|
 | Reference, joint requests | 126/126 | 126/126 | 822/853 | 1,074/1,105 |
-| NPU, joint requests | 124/126 | 126/126 | 808/853 | 1,058/1,105 |
+| NPU, tiled attention (default), joint | 124/126 | 126/126 | 808/853 | 1,058/1,105 |
+| NPU, original attention, joint | 124/126 | 126/126 | 808/853 | 1,058/1,105 |
 | NPU, one question per request | 125/126 | 123/126 | 828/853 | 1,076/1,105 |
 
-- In joint requests, the NPU chooses the same option as the reference in 196 of 205 choice questions and gives a probability on the same side of 0.5 in 958 of 1,004 yes/no questions. The yes/no probabilities differ by 0.016 at the median and by 0.169 at the 90th percentile.
-- With the reference's image features given to the NPU language model, joint requests get 1,056 correct. The difference from the reference comes from the int4 language model on the NPU; the NPU vision encoder does not lower the total.
-- 23 questions are correct in the reference and wrong in the NPU's joint requests. All are yes/no questions, the reference's probability is between 0.2 and 0.8 in 22 of them, and 20 are correct on the NPU with one question per request.
-- The reference ran the full set as joint requests.
+The two CPU attention implementations returned identical logits for all 1,200 screenshot questions and all 12 text questions. Compared with an earlier NPU run, both implementations produced different logits on one screenshot. The number of correct answers on that screenshot stayed at 10.
+
+Across all 100 screenshots, tiled attention reduced total time from **496.25 s to 462.20 s (6.9%)**. The median fell from **4.91 s to 4.59 s**. Every screenshot took less time in this comparison. Total language inference time fell from 334.17 s to 300.29 s (10.1%).
 
 | Time per request, median | Text | 1280×800 | 1920×1080 | Office and IT tools |
 |---|---:|---:|---:|---:|
 | Tokens in a joint request | 142–679 | 1,545 | 2,135 | 1,649–1,697 |
 | Reference, joint request | 3.4 s | 28.9 s | 52.1 s | 43.0 s |
-| NPU, joint request | 0.98 s | 3.4 s | 6.0 s | 4.8 s |
+| NPU, tiled attention (default), joint | 0.72 s | 3.25 s | 5.68 s | 4.58 s |
+| NPU, original attention, joint | 0.73 s | 3.56 s | 6.17 s | 4.90 s |
 | NPU, one question per request | 0.40 s | 2.3 s | 3.6 s | 2.4 s |
 | NPU, the 12 requests of one screenshot | | 28.3 s | 45.3 s | 30.3 s |
 
-- A joint request at 1280×800 spends 0.61 s in the vision encoder and 2.75 s in the language model; at 1920×1080, 1.78 s and 4.10 s. With one question per request, the vision encoder runs for the first of the 12 requests of a screenshot.
-- The language model takes 0.58 s for 181 tokens, 2.20 s for 1,108, 3.02 s for 1,545, 4.65 s for 2,135 and 11.2 s for 4,087. In an ONNX Runtime profile of the 1,545-token sequence, the CPU attention is about a fifth of the operator time.
-- These measurements use the Default NPU power mode.
+With tiled attention, the median times for vision and language inference were 0.58 s and 2.61 s at 1280×800, and 1.68 s and 3.92 s at 1920×1080. With original attention, language inference took 2.93 s and 4.36 s respectively.
 
 | Memory, working set | |
 |---|---:|
-| NPU, joint requests, highest | 5.65 GiB |
+| NPU, tiled attention (default), joint requests, highest | 5.18 GiB |
+| NPU, original attention, joint requests, highest | 5.44 GiB |
 | NPU, one question per request, highest | 5.40 GiB |
 | Reference, highest | 9.93 GiB |
 
-With parts built by `convert.ps1`, 46 requests of the test set (10 joint requests and 36 with one question) gave the same logits as in the runs above. A second build, from a fresh clone of this repository with a new conversion environment, gave the same responses as the first, to the last digit, for `examples/text.json` and for `examples/screen.json` with a 1280×800 screenshot.
+### Earlier reference comparisons
+
+With the original CPU attention operator, the NPU agreed with the BF16 reference on 196 of 205 choices and on which side of 0.5 the probability fell for 958 of 1,004 yes/no questions. Absolute yes/no probability differences were 0.016 at the median and 0.169 at the 90th percentile. Supplying the reference's image features to the NPU language model gave 1,056 correct answers on joint requests.
+
+Of the 23 questions that the reference got right and the NPU got wrong in joint requests, all were yes/no questions. The reference assigned probabilities between 0.2 and 0.8 in 22 cases. Asking one question at a time recovered 20 of the 23.
+
+The original conversion check compared 46 requests (10 joint and 36 single) with those earlier NPU runs and reproduced the logits. A second build from a fresh clone and a new conversion environment reproduced the responses to `examples/text.json` and `examples/screen.json` with a 1280×800 screenshot.
 
 ## Differences from the official implementation
 
@@ -217,7 +240,42 @@ The script creates the first NPU session of the language model and of the vision
 
 Two runs of the script gave 21 files of the same sizes, 15 of them with the same SHA256, among them every weight file and compiled constant file. `language-npu/model.onnx` held the same nodes and initializers, with its value information in another order. The vision cache's description and the four `dd_metastate_*.state` and `.meta` files differ because the NPU runtime writes them differently in every first session.
 
-`-Out` selects another destination folder; the script does not write into an existing folder. `-ConvertPython`, `-RyzenPython`, `-Deployment`, `-ModelPath` and `-VisionSource` replace the values of `configs/local.json`. To serve parts in another folder, run setup with `-PartsPath <folder>`.
+`-Out` selects a new destination folder. A standard conversion stops if the destination already exists. `-ConvertPython`, `-RyzenPython`, `-Deployment`, `-ModelPath` and `-VisionSource` override the corresponding settings for one conversion.
+
+### Experimental partial fusion
+
+**This option can change outputs without reporting an error.** Leave it off for normal use. Ryzen AI 1.9.0's `flexible_fusion` lets neighboring NPU kernels share intermediate buffers. The launcher sets `RYZENAI_EP_ASYNC=0` before starting Python, and the Python runtime sets it before registering the provider.
+
+We compared SHA256 hashes of the complete language hidden states against the original graph and CPU attention on the same inputs. With partial fusion and tiled attention, 4 of the first 500 inferences across 100 fresh processes differed. All four occurred on the third call when the sequence grew from 181 to 1,545 to 2,135 tokens. These processes inherited `RYZENAI_EP_ASYNC=1` and set it to `0` in Python before provider registration.
+
+To check the failing input order, we ran 181, 1,545, 2,135, 181 and 1,545 tokens in each fresh process. For the two partial fusion configurations we set `RYZENAI_EP_ASYNC=0` **before** starting Python. The standard graph used the SDK default.
+
+| Language graph | CPU attention | Fresh processes | Hidden-state mismatches |
+|---|---|---:|---:|
+| Standard | Tiled (default) | 20 | 0/100 |
+| Partial fusion | Tiled | 20 | 1/100 |
+| Partial fusion | Original | 5 | 1/25 |
+
+These tests cover specific inputs on one machine. The cause of the mismatches remains unknown.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1 -PartialFusion
+powershell -NoProfile -ExecutionPolicy Bypass -File .\serve.ps1 -PartialFusion
+```
+
+On a new build, the converter exports the language model once for both graphs and converts vision once. For existing standard parts, it verifies the manifest and skips the standard NPU graph and vision stages. Supply `-LanguageExport <folder>` with the matching int4 GenAI export to skip the export step as well. If the two extra files are already present, the command verifies them and exits.
+
+The converter compares the language configuration and SHA256 hashes of the packed weights, external data and transaction archive before adding `language-npu/model.fusion.onnx` and `language-npu/model.fusion.pb.bin` to the same parts folder and manifest. Both graphs share the original weight and cache files. Omit `-PartialFusion` when serving to return to the standard graph.
+
+### Rebuilding the CPU kernel
+
+The bundled DLL targets the Windows x64 Ryzen AI 1.9.0 environment with ONNX Runtime 1.30.0. To rebuild it from source, install Visual Studio C++ x64 Build Tools and the Windows SDK, stop the server and run the following from the repository root.
+
+```powershell
+$sdk = (Get-Content .\configs\local.json -Raw | ConvertFrom-Json).ryzen_python
+& $sdk -B .\tools\build_attention.py
+& $sdk -B -m unittest discover -s tests -p test_attention.py
+```
 
 ## Repository layout
 
@@ -225,17 +283,20 @@ Two runs of the script gave 21 files of the same sizes, 15 of them with the same
 |---|---|
 | `setup.ps1`, `convert.ps1`, `serve.ps1` | PowerShell entry points |
 | `src/pplx_decider_npu/` | `NpuDecider`, the NPU sessions, vision padding and the HTTP server |
+| `src/pplx_decider_npu/bin/win_amd64/` | Tiled CPU attention DLL and the ONNX Runtime C++ API license |
+| `pyproject.toml`, `setup.cfg` | Package contents and the Windows x64 wheel tag |
+| `native/tiled_gqa.cpp`, `tools/build_attention.py` | Kernel source and rebuild script |
 | `tools/convert/` | Language export, 1.9.0 conversion, noncausal attention, vision weights and graph fixes, cache creation and runtime file selection |
 | `tools/download.py`, `tools/make_manifest.py`, `tools/check_paths.py` | Pinned downloads and hashes, manifests and machine-path checks |
 | `tools/reference.py` | The official `Decider` on the CPU with BF16 weights, for comparison |
 | `configs/example.json` | Runtime version and pinned revisions |
 | `environments/convert.txt` | Pinned conversion packages |
 | `examples/` | Request files, an HTTP client and a Python example |
-| `tests/` | CPU tests of the request handling, limits, state handling, image cache, server routes and path check |
+| `tests/` | CPU tests of the request handling, limits, state handling, image cache, server routes, CPU attention, shared parts and path checks |
 | `LICENSE`, `LICENSE-Apache-2.0.txt`, `NOTICE` | Script license, model license and sources |
 
 ## License
 
-The scripts use the MIT License ([LICENSE](LICENSE)). The NPU parts that `convert.ps1` builds derive from perplexity-ai/pplx-decider-flash-v1.2 under the Apache License 2.0, which derives from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder also derives from AMD's Qwen3.5 export; AMD's modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The Apache text is in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt). The official model files, including the request protocol code that this port imports, are downloaded from Perplexity.
+The scripts and custom CPU kernel use the MIT License ([LICENSE](LICENSE)). The NPU parts that `convert.ps1` builds derive from perplexity-ai/pplx-decider-flash-v1.2 under the Apache License 2.0, which derives from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder also derives from AMD's Qwen3.5 export; AMD's modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The Apache text is in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt). The official model files, including the request protocol code that this port imports, are downloaded from Perplexity.
 
 This port is unofficial. See [NOTICE](NOTICE) for sources and licenses. AMD and Ryzen are trademarks of Advanced Micro Devices, Inc.

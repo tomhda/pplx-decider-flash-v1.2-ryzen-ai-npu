@@ -61,12 +61,19 @@ def main():
     signal.signal(signal.SIGINT, signal.default_int_handler)
     if hasattr(signal, "SIGBREAK"): signal.signal(signal.SIGBREAK, signal.default_int_handler)
     p = argparse.ArgumentParser(); p.add_argument("--config", type=Path, required=True)
+    p.add_argument("--parts", type=Path, help="Use another parts folder for this server process")
+    p.add_argument("--standard-attention", action="store_true", help="Use the original CPU GroupQueryAttention")
+    p.add_argument("--partial-fusion", action="store_true", help="Experimental language graph with known mismatches")
+    p.add_argument("--max-pixels", type=int, help="Override the checkpoint's image area limit")
     p.add_argument("--port", type=int, default=8742); a = p.parse_args()
     cfg = json.loads(a.config.read_text(encoding="utf-8-sig"))
     from . import NpuDecider, runtime
     status = 0; server = None
     try:
-        decider = NpuDecider.from_pretrained(cfg["model_path"], parts=cfg["parts_path"], deployment=cfg["deployment"])
+        decider = NpuDecider.from_pretrained(
+            cfg["model_path"], parts=a.parts or cfg["parts_path"], deployment=cfg["deployment"],
+            tiled_attention=not a.standard_attention, partial_fusion=a.partial_fusion, max_pixels=a.max_pixels,
+        )
         decider.warmup()
         server = HTTPServer(("127.0.0.1", a.port), handler_for(decider))
         print(f"pplx-decider-flash-v1.2 ready on http://127.0.0.1:{a.port}/v1/decide", flush=True)

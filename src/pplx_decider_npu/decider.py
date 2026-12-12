@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 import types
 
+from .fusion import language_model
 from .protocol_loader import protocol
 from .runtime import _NPU_LOCK
 
@@ -26,6 +27,8 @@ class NpuDecider:
         max_pixels=None,
         cpu_threads=8,
         cache_size=8,
+        tiled_attention=True,
+        partial_fusion=False,
     ):
         return cls(
             checkpoint,
@@ -35,6 +38,8 @@ class NpuDecider:
             max_pixels=max_pixels,
             cpu_threads=cpu_threads,
             cache_size=cache_size,
+            tiled_attention=tiled_attention,
+            partial_fusion=partial_fusion,
         )
 
     @staticmethod
@@ -64,8 +69,12 @@ class NpuDecider:
         max_pixels=None,
         cpu_threads=8,
         cache_size=8,
+        tiled_attention=True,
+        partial_fusion=False,
     ):
         self.validate_limits(max_length, max_pixels)
+        if not isinstance(tiled_attention, bool) or not isinstance(partial_fusion, bool):
+            raise ValueError("tiled_attention and partial_fusion must be booleans")
         if (
             isinstance(cache_size, bool)
             or not isinstance(cache_size, int)
@@ -81,6 +90,7 @@ class NpuDecider:
         threads = cpu_threads
         lm_folder = Path(parts).resolve() / "language-npu"
         vision_folder = Path(parts).resolve() / "vision-npu"
+        lm_model = language_model(lm_folder, partial_fusion)
         import torch
         from transformers import AutoProcessor, AutoConfig, Qwen3_5Model
         from safetensors import safe_open
@@ -160,10 +170,13 @@ class NpuDecider:
             self.readout = f.get_tensor("weight").float()
         with self.lock:
             self.mutex = runtime.Mutex()
-            self.vision = Vision(vision_folder, self.deployment, threads)
+            # Configure and validate the language graph before either session
+            # registers the shared execution provider.
             session, device, self.lm_config = runtime.npu_session(
-                lm_folder / "model.onnx", threads, deployment=self.deployment
+                lm_model, threads, deployment=self.deployment,
+                tiled_attention=tiled_attention,
             )
+            self.vision = Vision(vision_folder, self.deployment, threads)
             self.runner = runtime.Runner(session, device, folder=lm_folder)
         self.last = []
 
