@@ -2,7 +2,7 @@
 
 AMD Ryzen AI NPU (XDNA 2) port of [perplexity-ai/pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2), Perplexity's 4B decision model for typed questions (choice, yes/no and score) about text and images. It takes the official request format on Windows, through a Python class with the official `decide` and `logits` methods and through a local HTTP server. The language model and the vision encoder run on the NPU with Ryzen AI Software 1.9.0; the attention of the eight full-attention layers runs on the CPU.
 
-This repository holds the setup, conversion and serving scripts, plus a Windows x64 CPU attention kernel and its source. `setup.ps1` downloads the official model, and `convert.ps1` builds the NPU parts from it and from the vision encoder export in [amd/Qwen3.5_4B_rai_1.9.0_npu](https://huggingface.co/amd/Qwen3.5_4B_rai_1.9.0_npu).
+This repository contains the runtime, prebuilt Windows x64 CPU attention DLL and conversion scripts. `setup.ps1` downloads the official checkpoint and the [ready-to-use NPU model files](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) from Hugging Face.
 
 ## What runs where
 
@@ -34,40 +34,37 @@ The features of the last eight images are kept, keyed by the SHA256 of the pixel
 ## Install
 
 - [Ryzen AI Software 1.9.0 and its NPU driver](https://ryzenai.docs.amd.com/en/latest/inst.html). The installer creates a Python venv, whose default location is `C:\Program Files\RyzenAI\ryzen-ai-1.9.0`. The server and the Python class run in that venv.
-- Miniforge or another conda installation, for the conversion environment.
-- About 20 GB of free SSD space. See [Disk](#disk).
+- About 12 GB of SSD space for model files, plus temporary download space. See [Disk](#disk).
 
-In a copy of this repository:
+Extract the [Windows x64 ZIP](https://github.com/tomhda/pplx-decider-flash-v1.2-ryzen-ai-npu/releases/latest) or clone the repository. Run setup in PowerShell from that folder.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -WithConvert
-powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-`setup.ps1 -WithConvert` performs four steps.
+Setup checks the SDK venv and deployment folder, downloads the following two pinned revisions, and writes `configs/local.json`. It uses the installed SDK environment as it is. You can then [start the server](#start-the-server).
 
-1. Checks the packages of the Ryzen AI 1.9.0 venv (PyTorch, Transformers, ONNX Runtime with the Ryzen AI provider 1.9.0 and their dependencies) and the SDK's `deployment` folder. Setup installs nothing into the SDK venv. The default Python is `C:\Program Files\RyzenAI\ryzen-ai-1.9.0\Scripts\python.exe`; the default deployment folder is `C:\Program Files\RyzenAI\1.9.0\deployment`.
-2. Downloads the official model at the full commit in `configs/example.json` into `models\pplx-decider-flash-v1.2` and verifies file sizes and SHA256 hashes against the model's `release-manifest.json`. That manifest lists outdated hashes for `README.md` and `tokenizer.json`; `configs/example.json` pins the hashes of the two files at that commit.
-3. Creates the conversion environment in `.envs\pplx-npu-convert`: Python 3.12.16, CPU PyTorch 2.15.0, torchvision 0.29.2 and `environments/convert.txt`, which includes the PyPI `onnxruntime-genai==0.14.1` model builder.
-4. Writes `configs/local.json`.
+1. The [official checkpoint](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) goes in `models/pplx-decider-flash-v1.2`. The runtime uses the tokenizer, request protocol, token embeddings and readout. Two entries in the published manifest are stale. `configs/example.json` pins the corrected sizes and SHA256 values for `README.md` and `tokenizer.json`.
+2. The [converted language model and vision encoder](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) go in `parts/`. Setup checks the manifest against its pinned SHA256 and verifies each runtime file before installation. It reuses existing parts after checking their own manifest, including local conversions.
 
-`convert.ps1` builds the NPU parts in `parts\`. It takes 20 minutes on the verified machine. See [Conversion](#conversion). Existing standard parts work as they are. The bundled DLL needs no compiler at installation.
+Conda and the conversion tools are only needed for [building the parts yourself](#conversion).
 
 | Option of `setup.ps1` | Effect |
 |---|---|
 | `-ModelPath`, `-PartsPath` | Folders for the official model and the parts. An existing model folder is checked and completed |
 | `-RyzenPython`, `-Deployment` | The SDK venv's `Scripts\python.exe` and the SDK's `deployment` folder in another location |
-| `-WithConvert` | Creates the conversion environment |
+| `-WithConvert` | Prepare the conversion environment and skip downloading NPU parts. Existing parts are checked and kept |
 
 ### Disk
 
 | | Size |
 |---|---:|
 | Official model (perplexity-ai/pplx-decider-flash-v1.2) | 9.10 GB |
-| NPU parts | 2.66 GB |
-| Conversion environment | 1.15 GB |
+| [NPU parts](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu/tree/main) | 2.66 GB |
+| Total for inference | 11.76 GB |
+| Optional conversion environment | 1.15 GB |
 
-For a standard build the repository folder takes up to 19.1 GB while `convert.ps1` runs and 13.1 GB afterwards. Allow about 2.1 GB of additional temporary space if you also build the experimental graph. Only 1.56 MB of additional files remain.
+When rebuilding locally, the repository folder takes up to 19.1 GB during conversion and 13.1 GB afterwards. Allow about 2.1 GB of additional temporary space if you also build the experimental graph. Only 1.56 MB of additional files remain.
 
 ## Start the server
 
@@ -219,7 +216,16 @@ The original conversion check compared 46 requests (10 joint and 36 single) with
 
 ## Conversion
 
-`convert.ps1` runs these stages in order, in the conversion environment and the SDK venv.
+The prebuilt parts from Hugging Face are ready to use after setup. To reproduce them locally, install Miniforge or another conda distribution and allow about 20 GB of free space for a standard build. From a fresh checkout run the following.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -WithConvert
+powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1
+```
+
+If you already have parts, add `-Out .\rebuild\local` to the conversion command and select the result with `serve.ps1 -PartsPath .\rebuild\local`. Use the optional `-PartialFusion` switch when converting if you also want the experimental graph.
+
+`setup.ps1 -WithConvert` creates `.envs/pplx-npu-convert` with Python 3.12.16, CPU PyTorch 2.15.0, torchvision 0.29.2 and the packages in `environments/convert.txt`, including the PyPI `onnxruntime-genai==0.14.1` builder. The standard conversion takes about 20 minutes on the verified machine.
 
 | Stage | Time | Highest working set |
 |---|---:|---:|
@@ -297,6 +303,6 @@ $sdk = (Get-Content .\configs\local.json -Raw | ConvertFrom-Json).ryzen_python
 
 ## License
 
-The scripts and custom CPU kernel use the MIT License ([LICENSE](LICENSE)). The NPU parts that `convert.ps1` builds derive from perplexity-ai/pplx-decider-flash-v1.2 under the Apache License 2.0, which derives from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder also derives from AMD's Qwen3.5 export; AMD's modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The Apache text is in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt). The official model files, including the request protocol code that this port imports, are downloaded from Perplexity.
+The scripts and custom CPU kernel use the MIT License ([LICENSE](LICENSE)). The [NPU parts on Hugging Face](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) and local builds derive from perplexity-ai/pplx-decider-flash-v1.2 under the Apache License 2.0, which derives from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder also derives from AMD's Qwen3.5 export; AMD's modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The Apache text is in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt). The official model files, including the request protocol code that this port imports, are downloaded from Perplexity.
 
 This port is unofficial. See [NOTICE](NOTICE) for sources and licenses. AMD and Ryzen are trademarks of Advanced Micro Devices, Inc.

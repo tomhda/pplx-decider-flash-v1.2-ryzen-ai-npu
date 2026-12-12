@@ -1,8 +1,10 @@
-"""Verify pinned official files and download the AMD vision source when needed."""
+"""Verify the pinned checkpoint, prebuilt Ryzen AI parts and AMD vision source."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
+import tempfile
 
 def sha256(path):
     h = hashlib.sha256()
@@ -58,17 +60,58 @@ def verify_model(folder, data, cfg):
         files[name] = meta
     verify(folder, files)
 
-def parts(cfg):
-    folder = Path(cfg["parts_path"])
-    if not folder.exists():
-        print("Parts are missing; create them with convert.ps1", flush=True); return
+def parts_files(folder, cfg):
     data = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     if (data.get("ryzen_ai_version") != "1.9.0" or data.get("reading") != "bidirectional"
             or data.get("model_revision") != cfg["model_revision"]):
         raise ValueError("Parts manifest does not match this model and runtime")
     if not {"language-npu/model.onnx", "language-npu/genai_config.json", "vision-npu/replaced.onnx"} <= data["files"].keys():
         raise ValueError("Parts manifest is missing required runtime files")
-    verify(folder, data["files"])
+    return data["files"]
+
+
+def parts(cfg, *, download=False):
+    folder = Path(cfg["parts_path"]).resolve()
+    if (folder / "manifest.json").is_file():
+        # Locally rebuilt graphs and caches may differ from the distributed ones.
+        verify(folder, parts_files(folder, cfg))
+        return
+    if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        raise ValueError("Missing parts manifest in a nonempty location. Choose a fresh -PartsPath.")
+    if not download:
+        print("Run convert.ps1 to build local parts.", flush=True)
+        return
+
+    from huggingface_hub import hf_hub_download, snapshot_download
+    repo, revision = cfg["parts_repo"], cfg["parts_revision"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("The NPU parts revision must be a full commit hash")
+    print(f"Downloading {repo}@{revision} to {folder}", flush=True)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".pplx-") as tmp:
+        stage = Path(tmp)
+        hf_hub_download(repo, "manifest.json", revision=revision, local_dir=stage)
+        if sha256(stage / "manifest.json") != cfg["parts_manifest_sha256"]:
+            raise ValueError("NPU parts manifest differs from the pinned release")
+        files = parts_files(stage, cfg)
+        documents = ["LICENSE", "LICENSE-AMD", "NOTICE"]
+        snapshot_download(repo, revision=revision, local_dir=stage,
+                          allow_patterns=[*files, *documents], max_workers=4)
+        verify(stage, files)
+        # Publish the manifest last. Never replace a user build or its contents.
+        entries = ["language-npu", "vision-npu", *documents, "manifest.json"]
+        folder.mkdir(exist_ok=True)
+        if any(folder.iterdir()):
+            raise FileExistsError(f"Parts destination changed during download: {folder}")
+        moved = []
+        try:
+            for name in entries:
+                (stage / name).rename(folder / name)
+                moved.append(name)
+        except BaseException:
+            for name in reversed(moved):
+                (folder / name).rename(stage / name)
+            raise
 
 def vision_source(cfg, destination, existing=None):
     destination = Path(destination)
@@ -90,4 +133,4 @@ def vision_source(cfg, destination, existing=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(); p.add_argument("--config", type=Path, required=True)
     a = p.parse_args(); cfg = json.loads(a.config.read_text(encoding="utf-8-sig"))
-    model(cfg); parts(cfg)
+    model(cfg); parts(cfg, download=True)

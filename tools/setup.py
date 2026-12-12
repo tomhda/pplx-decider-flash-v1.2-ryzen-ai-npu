@@ -30,7 +30,9 @@ def main():
     if errors: raise RuntimeError("SDK dependencies missing or incompatible; leave the SDK unchanged: " + "; ".join(errors))
     cfg = json.loads((ROOT / "configs/example.json").read_text())
     cfg.update({k: str(getattr(a, k).resolve()) for k in ("ryzen_python", "deployment", "model_path", "parts_path")})
-    model(cfg); parts(cfg)
+    model(cfg)
+    # Keep the original -WithConvert, convert.ps1 workflow free of prebuilt parts.
+    parts(cfg, download=not a.with_convert)
     prefix = ROOT / ".envs/pplx-npu-convert"; python = prefix / "python.exe"
     if a.with_convert:
         started = time.perf_counter()

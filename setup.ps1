@@ -1,4 +1,4 @@
-# Verify the SDK and checkpoint; optionally create the isolated conversion environment.
+# Download the pinned checkpoint and NPU parts, or prepare a local conversion.
 param(
     [string]$RyzenPython = (Join-Path $env:ProgramFiles 'RyzenAI\ryzen-ai-1.9.0\Scripts\python.exe'),
     [string]$Deployment = (Join-Path $env:ProgramFiles 'RyzenAI\1.9.0\deployment'),
