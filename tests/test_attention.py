@@ -115,6 +115,33 @@ class TiledTests(unittest.TestCase):
         out = self.tiled.run(None, data)[0]
         np.testing.assert_array_equal(out[0, 0], np.full(4096, 1 / 193, dtype=np.float16))
 
+    def test_readout_matches_selected_queries_with_all_keys(self):
+        from pplx_decider_npu.fast_prefill import marker_rows
+
+        model = attention.rewrite(example())
+        graph = model.graph
+        del graph.node[3:]
+        graph.input.append(h.make_tensor_value_info("markers", T.INT64, ["m"]))
+        node = graph.node[-1]
+        node.op_type = "ReadoutGQA"
+        graph.node.insert(2, h.make_node("Gather", [node.input[0], "markers"], ["selected"], axis=1))
+        graph.node[-1].input[0] = "selected"
+        graph.output[0].type.tensor_type.shape.dim[1].dim_param = "m"
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 4
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.register_custom_ops_library(str(attention.LIBRARY))
+        session = ort.InferenceSession(model.SerializeToString(), options, providers=["CPUExecutionProvider"])
+        for s, count in [(17, 1), (193, 12), (679, 16), (1545, 12), (2135, 17),
+                         (256, 193), (4096, 3)]:
+            with self.subTest(length=s, markers=count):
+                data = feed(s)
+                rows = marker_rows(np.linspace(0, s - 1, count, dtype=np.int64), s)
+                out, k, v = self.reference.run(None, data)
+                actual = session.run(None, {**data, "markers": rows})
+                for x, y in zip(actual, [out[:, rows], k, v], strict=True):
+                    np.testing.assert_array_equal(x.view(np.uint16), y.view(np.uint16))
+
     def test_reject_mask_or_nonempty_past(self):
         data = feed(193)
         for changes in ({"last": np.array([191], np.int32)},

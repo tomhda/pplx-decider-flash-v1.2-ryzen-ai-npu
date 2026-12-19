@@ -1,4 +1,4 @@
-"""Rebuild the bundled x64 CPU attention operator in the SDK environment."""
+"""Rebuild the bundled x64 CPU attention and gate operators in the SDK environment."""
 
 import os
 from pathlib import Path

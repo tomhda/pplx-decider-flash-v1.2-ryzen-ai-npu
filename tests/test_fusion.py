@@ -46,6 +46,7 @@ class FusionTest(unittest.TestCase):
             args = init.call_args.kwargs
             self.assertTrue(args["tiled_attention"])
             self.assertFalse(args["partial_fusion"])
+            self.assertFalse(args["fast_prefill"])
             self.assertIsNone(args["max_pixels"])
 
     def test_false_string_cannot_enable_experimental_graph(self):

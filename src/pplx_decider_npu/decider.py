@@ -29,6 +29,7 @@ class NpuDecider:
         cache_size=8,
         tiled_attention=True,
         partial_fusion=False,
+        fast_prefill=False,
     ):
         return cls(
             checkpoint,
@@ -40,6 +41,7 @@ class NpuDecider:
             cache_size=cache_size,
             tiled_attention=tiled_attention,
             partial_fusion=partial_fusion,
+            fast_prefill=fast_prefill,
         )
 
     @staticmethod
@@ -71,10 +73,16 @@ class NpuDecider:
         cache_size=8,
         tiled_attention=True,
         partial_fusion=False,
+        fast_prefill=False,
     ):
         self.validate_limits(max_length, max_pixels)
         if not isinstance(tiled_attention, bool) or not isinstance(partial_fusion, bool):
             raise ValueError("tiled_attention and partial_fusion must be booleans")
+        if not isinstance(fast_prefill, bool):
+            raise ValueError("fast_prefill must be a boolean")
+        if fast_prefill and (partial_fusion or not tiled_attention):
+            raise ValueError("Fast prefill requires tiled attention and the standard NPU graph")
+        self.fast_prefill = fast_prefill
         if (
             isinstance(cache_size, bool)
             or not isinstance(cache_size, int)
@@ -174,7 +182,7 @@ class NpuDecider:
             # registers the shared execution provider.
             session, device, self.lm_config = runtime.npu_session(
                 lm_model, threads, deployment=self.deployment,
-                tiled_attention=tiled_attention,
+                tiled_attention=tiled_attention, fast_prefill=fast_prefill,
             )
             self.vision = Vision(vision_folder, self.deployment, threads)
             self.runner = runtime.Runner(session, device, folder=lm_folder)
@@ -281,14 +289,20 @@ class NpuDecider:
                     "position_ids": positions.numpy(),
                     "attention_mask": np.ones((1, chunk.length), np.int64),
                 }
+                markers = chunk.markers.numpy()
+                if self.fast_prefill:
+                    from .fast_prefill import marker_rows
+
+                    arrays["marker_rows"] = marker_rows(markers, chunk.length)
                 hidden, seconds = self.runner.run(arrays)
                 language_seconds += seconds
+                rows = len(arrays["marker_rows"]) if self.fast_prefill else chunk.length
                 if (
-                    hidden.shape != (1, chunk.length, 2560)
+                    hidden.shape != (1, rows, 2560)
                     or not np.isfinite(hidden).all()
                 ):
                     raise RuntimeError("Invalid LM output")
-                marker_hidden = hidden[0, chunk.markers.numpy()]
+                marker_hidden = hidden[0, :len(markers)] if self.fast_prefill else hidden[0, markers]
                 with torch.inference_mode():
                     raw = (torch.from_numpy(marker_hidden) @ self.readout.T).numpy()
                 for i, (key, count) in enumerate(

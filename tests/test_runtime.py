@@ -66,13 +66,15 @@ class ExampleTest(unittest.TestCase):
         spec.loader.exec_module(module)
         config = {"model_path": "checkpoint", "parts_path": "parts", "deployment": "deployment"}
         response = {"answers": {"q": 0.25}}
-        for logits in (False, True):
+        for logits, fast in ((False, False), (True, False), (False, True), (True, True)):
             decider = Mock()
             decider.decide.return_value = response
             decider.logits.return_value = [{"q": [0.0, 1.0]}]
             arguments = ["decide.py", "request.json", "--image", "first.png", "--image", "second.png"]
             if logits:
                 arguments.append("--logits")
+            if fast:
+                arguments.append("--fast-prefill")
             with patch.object(sys, "argv", arguments), patch.object(
                 Path, "read_text", side_effect=[json.dumps(config), '{"questions":{}}']
             ), patch.object(module.NpuDecider, "from_pretrained", return_value=decider) as create:
@@ -80,7 +82,7 @@ class ExampleTest(unittest.TestCase):
                 with contextlib.redirect_stdout(output):
                     module.main()
             request = {"questions": {}, "images": ["first.png", "second.png"]}
-            create.assert_called_once_with("checkpoint", parts="parts", deployment="deployment")
+            create.assert_called_once_with("checkpoint", parts="parts", deployment="deployment", fast_prefill=fast)
             if logits:
                 decider.logits.assert_called_once_with([request])
                 decider.decide.assert_not_called()

@@ -96,11 +96,13 @@ def to_float(v):
     return (u.astype(np.uint32) << 16).view(np.float32).reshape(v.shape())
 
 
-def npu_session(model, threads=8, deployment=None, *, tiled_attention=False):
+def npu_session(model, threads=8, deployment=None, *, tiled_attention=False, fast_prefill=False):
     model = Path(model).resolve()
     from .fusion import configure, DESCRIPTOR
 
     # Standalone language sessions also run during conversion and verification.
+    if fast_prefill and (not tiled_attention or model.name != "model.onnx"):
+        raise ValueError("Fast prefill requires tiled attention and the standard NPU graph")
     fused = configure(model)
     if fused and not model.with_name(DESCRIPTOR).is_file():
         raise FileNotFoundError(model.with_name(DESCRIPTOR))
@@ -145,13 +147,13 @@ def npu_session(model, threads=8, deployment=None, *, tiled_attention=False):
     so.add_session_config_entry("dd_cache", "cache")
     so.register_custom_ops_library(str(dll))
     source = model.name
-    if tiled_attention:
-        from .attention import prepare
-
-        source = prepare(model, so)
     old = Path.cwd()
     try:
         os.chdir(model.parent)
+        if tiled_attention:
+            from .attention import prepare
+
+            source = prepare(model, so, fast_prefill=fast_prefill)
         session = ort.InferenceSession(source, so)
     finally:
         os.chdir(old)

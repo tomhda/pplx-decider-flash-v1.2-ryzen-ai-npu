@@ -18,6 +18,7 @@ def main():
     parser.add_argument("request", type=Path)
     parser.add_argument("--image", type=Path, action="append", default=[])
     parser.add_argument("--logits", action="store_true")
+    parser.add_argument("--fast-prefill", action="store_true", help="Use CPU gates and marker queries")
     args = parser.parse_args()
     config = json.loads((ROOT / "configs/local.json").read_text(encoding="utf-8-sig"))
     request = json.loads(args.request.read_text(encoding="utf-8"))
@@ -27,6 +28,7 @@ def main():
         config["model_path"],
         parts=config["parts_path"],
         deployment=config["deployment"],
+        fast_prefill=args.fast_prefill,
     )
     response = decider.logits([request]) if args.logits else decider.decide(request)
     print(json.dumps(response, indent=2))

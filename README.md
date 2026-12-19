@@ -2,7 +2,7 @@
 
 AMD Ryzen AI NPU (XDNA 2) port of [perplexity-ai/pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2), Perplexity's 4B decision model for typed questions (choice, yes/no and score) about text and images. It takes the official request format on Windows, through a Python class with the official `decide` and `logits` methods and through a local HTTP server. The language model and the vision encoder run on the NPU with Ryzen AI Software 1.9.0; the attention of the eight full-attention layers runs on the CPU.
 
-This repository contains the runtime, prebuilt Windows x64 CPU attention DLL and conversion scripts. `setup.ps1` downloads the official checkpoint and the [ready-to-use NPU model files](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) from Hugging Face.
+This repository contains the runtime, a prebuilt Windows x64 DLL for CPU attention and optional parallel gates, and conversion scripts. `setup.ps1` downloads the official checkpoint and the [ready-to-use NPU model files](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) from Hugging Face.
 
 ## What runs where
 
@@ -78,6 +78,7 @@ The default uses tiled CPU attention, the standard NPU graph and the checkpoint'
 
 | Option of `serve.ps1` | Effect for this process |
 |---|---|
+| `-FastPrefill` | Use [parallel CPU gates and final-layer marker queries](#fast-prefill). Requires the standard NPU graph, tiled attention and AVX-512F/BW |
 | `-StandardAttention` | Use ONNX Runtime's original CPU `GroupQueryAttention` without the bundled DLL |
 | `-MaxPixels 1048576` | Lower the limit from 1,638,400 pixels per image. Resizing can change answers, especially for small text |
 | `-PartsPath <folder>` | Select another parts folder |
@@ -144,6 +145,7 @@ logits = decider.logits([request])
 | `cache_size` | 8 | Images whose features are kept. Set to 0 to disable the cache |
 | `tiled_attention` | `True` | Set to `False` for the original CPU attention operator |
 | `partial_fusion` | `False` | Select the experimental graph from the same parts folder |
+| `fast_prefill` | `False` | Enable the same optimizations as `serve.ps1 -FastPrefill` |
 
 `decide`, `logits` and `warmup` take and return what the official `Decider` methods do. Invalid requests raise the official `RequestError` and `LengthError`. One process holds the NPU: a second process that creates an `NpuDecider` stops with an error.
 
@@ -156,6 +158,34 @@ A sequence takes up to 4,096 tokens. A request that needs more is split by the o
 ### Images
 
 An image takes up to 8,192 patches after resizing, which is 2,097,152 pixels. The default `max_pixels` of 1,638,400 stays within it.
+
+## Fast prefill
+
+Use the standard 1.9.0 parts with the bundled Windows x64 DLL. No model download or conversion is needed if the parts are already installed.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\serve.ps1 -FastPrefill
+```
+
+For direct inference, add `--fast-prefill` to [examples/decide.py](examples/decide.py) or pass `fast_prefill=True` to [`NpuDecider.from_pretrained`](src/pplx_decider_npu/decider.py). Leave `tiled_attention=True` and `partial_fusion=False`. The runtime checks the language graph and the activation tables before inference. Omit the option to restore the default path.
+
+* **Parallel gates.** At startup the [runtime](src/pplx_decider_npu/fast_prefill.py) evaluates the Ryzen AI SiLU and sigmoid operators on all 65,280 finite BF16 bit patterns. The [CPU kernel](native/fast_gate.h) uses the input bits to look up an activation, multiplies it by the attention output in FP32 and rounds once to BF16. The 24 SiLU gates and 8 sigmoid gates use the existing ONNX Runtime thread pool. The 32-channel beta gates stay on the NPU.
+* **Final-layer attention.** The checkpoint reads one position per question. After rotary embedding in the last layer, [attention](native/tiled_gqa.cpp) uses only the queries at those markers. Every query still sees every key and value, including later tokens. The gate, output projection and final MLP use the same selected rows. For fewer than 16 markers the runtime repeats the last selected row to keep a matrix operation and discards the extra results. The input sequence, positions and question grouping stay unchanged.
+
+### Response time with fast prefill
+
+Each request sent 12 questions about a public screenshot to `NpuDecider.decide`. The measurements include preprocessing, vision, language inference and the answer calculations. The image cache was cleared for each request. The Ryzen AI 7 PRO 350 used AC power, Default NPU mode and eight CPU threads on Windows 11 with Ryzen AI Software 1.9.0 (2026-12-19).
+
+| Median per screenshot | Default | Fast prefill | Change | Faster screens |
+|---|---:|---:|---:|---:|
+| 1280×800, separate processes | 3.224 s | 3.305 s | +2.5% | 4/11 |
+| 1280×800, alternating order | 3.350 s | 3.120 s | -6.9% | 10/11 |
+| 1280×800, reversed order | 3.329 s | 3.099 s | -6.9% | 11/11 |
+| 1920×1080, reversed order | 6.039 s | 5.458 s | -9.6% | 11/11 |
+
+The separate processes ran the default build at `d0721d2` and then the fast path, each after the usual warm-up. The paired tests kept both language sessions in one process and ran them one at a time on each screen, alternating which ran first. The first paired test warmed up on a 1280×800 image. The repeat warmed up on both sizes, reversed the order of the screens and swapped which configuration ran first on each 1280×800 screen. Only the repeat covered all 11 screens at 1920×1080.
+
+[Per-request timings and output hashes](docs/fast-prefill.csv) cover all three comparisons, including the smaller 1920×1080 samples and four text requests per comparison. Answers, probabilities and logits matched for all 612 question comparisons, including repeats. A separate replay of 47 saved inputs through 4,087 tokens matched the default hidden states at every readout marker bit for bit.
 
 ## Measured
 
@@ -281,6 +311,7 @@ The bundled DLL targets the Windows x64 Ryzen AI 1.9.0 environment with ONNX Run
 $sdk = (Get-Content .\configs\local.json -Raw | ConvertFrom-Json).ryzen_python
 & $sdk -B .\tools\build_attention.py
 & $sdk -B -m unittest discover -s tests -p test_attention.py
+& $sdk -B -m unittest discover -s tests -p test_fast_prefill.py
 ```
 
 ## Repository layout
@@ -289,9 +320,9 @@ $sdk = (Get-Content .\configs\local.json -Raw | ConvertFrom-Json).ryzen_python
 |---|---|
 | `setup.ps1`, `convert.ps1`, `serve.ps1` | PowerShell entry points |
 | `src/pplx_decider_npu/` | `NpuDecider`, the NPU sessions, vision padding and the HTTP server |
-| `src/pplx_decider_npu/bin/win_amd64/` | Tiled CPU attention DLL and the ONNX Runtime C++ API license |
+| `src/pplx_decider_npu/bin/win_amd64/` | DLL for CPU attention and gates, plus the ONNX Runtime C++ API license |
 | `pyproject.toml`, `setup.cfg` | Package contents and the Windows x64 wheel tag |
-| `native/tiled_gqa.cpp`, `tools/build_attention.py` | Kernel source and rebuild script |
+| `native/tiled_gqa.cpp`, `native/fast_gate.h`, `tools/build_attention.py` | CPU kernels and rebuild script |
 | `tools/convert/` | Language export, 1.9.0 conversion, noncausal attention, vision weights and graph fixes, cache creation and runtime file selection |
 | `tools/download.py`, `tools/make_manifest.py`, `tools/check_paths.py` | Pinned downloads and hashes, manifests and machine-path checks |
 | `tools/reference.py` | The official `Decider` on the CPU with BF16 weights, for comparison |

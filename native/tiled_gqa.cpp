@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "fast_gate.h"
+
 namespace {
 using Half = uint16_t;
 constexpr int D = 256, H = 16, G = 4;
@@ -68,7 +70,7 @@ struct Work {
     const Half *q, *k, *v;
     Half *y, *pk, *pv;
     float *fk, *fv;
-    int s, pieces;
+    int s, queries, pieces;
     std::mutex mutex;
     std::exception_ptr err;
     static void pack(void *raw, size_t id) noexcept {
@@ -88,8 +90,8 @@ struct Work {
         try {
             int head = int(id) % H, block = int(id) / H;
             // Balance the tiles to avoid a final singleton matrix-vector op.
-            int start = (block * a.s) / a.pieces;
-            int rows = ((block + 1) * a.s) / a.pieces - start;
+            int start = (block * a.queries) / a.pieces;
+            int rows = ((block + 1) * a.queries) / a.pieces - start;
             size_t offset = (start * H + head) * D, kv = (head / (H / G)) * a.s * D;
             a.tile.run(a.q + offset, a.fk + kv, a.fv + kv, a.y + offset, rows, a.s);
         } catch (...) {
@@ -102,7 +104,8 @@ struct Work {
 struct Kernel {
     Tile tile;
     int size;
-    Kernel(const OrtKernelInfo *info) {
+    bool readout;
+    Kernel(const OrtKernelInfo *info, bool readout) : readout(readout) {
         size = static_cast<int>(Ort::ConstKernelInfo(info).GetAttribute<int64_t>("tile_size"));
         if (size < 32 || size > 4096)
             throw std::invalid_argument("invalid tile size");
@@ -114,7 +117,14 @@ struct Kernel {
             if (shape.size() != 3 || shape[0] != 1 || shape[2] != H * D || shape[1] < 1 ||
                 shape[1] > 4096)
                 throw std::invalid_argument("expected [1,S,4096]");
-            int s = int(shape[1]);
+            // The last layer may have gathered the marker queries after RoPE.
+            // The bounds, cache and softmax still cover the entire sequence.
+            int queries = int(shape[1]);
+            auto key_shape = c.GetInput(1).GetTensorTypeAndShapeInfo().GetShape();
+            if (key_shape.size() != 3 || key_shape[1] < 1 || key_shape[1] > 4096 ||
+                (!readout && key_shape[1] != queries))
+                throw std::invalid_argument("unexpected GQA shape");
+            int s = int(key_shape[1]);
             auto input = [&](size_t i, std::vector<int64_t> dims) {
                 auto x = c.GetInput(i);
                 if (x.GetTensorTypeAndShapeInfo().GetShape() != dims)
@@ -144,7 +154,8 @@ struct Kernel {
                    kv.data(),
                    kv.data() + G * D * s,
                    s,
-                   (s + size - 1) / size};
+                   queries,
+                   (queries + size - 1) / size};
             c.ParallelFor(Work::pack, ((s + 127) / 128) * G, 0, &w);
             c.ParallelFor(Work::compute, w.pieces * H, 0, &w);
             if (w.err)
@@ -158,7 +169,9 @@ struct Kernel {
     }
 };
 struct Op : Ort::CustomOpBase<Op, Kernel, true> {
-    const char *GetName() const { return "TiledGQA"; }
+    bool readout;
+    explicit Op(bool readout = false) : readout(readout) {}
+    const char *GetName() const { return readout ? "ReadoutGQA" : "TiledGQA"; }
     size_t GetInputTypeCount() const { return 7; }
     size_t GetOutputTypeCount() const { return 3; }
     ONNXTensorElementDataType GetInputType(size_t i) const {
@@ -170,7 +183,7 @@ struct Op : Ort::CustomOpBase<Op, Kernel, true> {
     OrtStatusPtr CreateKernelV2(const OrtApi &api, const OrtKernelInfo *info,
                                 void **ptr) const noexcept {
         try {
-            *ptr = new Kernel(info);
+            *ptr = new Kernel(info, readout);
             return nullptr;
         } catch (const std::exception &e) {
             return api.CreateStatus(ORT_FAIL, e.what());
@@ -189,9 +202,15 @@ RegisterCustomOps(OrtSessionOptions *opts, const OrtApiBase *base) {
     Ort::InitApi(api);
     try {
         static Op op;
+        static Op readout(true);
+        static FastGateOp gate;
         static Ort::CustomOpDomain dom("pplx.cpu");
         static std::once_flag init;
-        std::call_once(init, [] { dom.Add(&op); });
+        std::call_once(init, [] {
+            dom.Add(&op);
+            dom.Add(&readout);
+            dom.Add(&gate);
+        });
         return api->AddCustomOpDomain(opts, dom);
     } catch (const std::exception &e) {
         return api->CreateStatus(ORT_FAIL, e.what());

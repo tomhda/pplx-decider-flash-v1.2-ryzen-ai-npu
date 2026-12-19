@@ -1,8 +1,11 @@
 # Start one SDK Python process; Ctrl-C stops its entire process tree.
 param([string]$Config = (Join-Path $PSScriptRoot 'configs\local.json'),
-      [string]$PartsPath, [switch]$StandardAttention, [switch]$PartialFusion,
+      [string]$PartsPath, [switch]$StandardAttention, [switch]$PartialFusion, [switch]$FastPrefill,
       [ValidateRange(1, 2097152)][int]$MaxPixels)
 $ErrorActionPreference = 'Stop'
+if ($FastPrefill -and ($StandardAttention -or $PartialFusion)) {
+    throw '-FastPrefill requires tiled attention and the standard NPU graph.'
+}
 if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { throw 'Missing configuration; run setup.ps1 first.' }
 $local = Get-Content -LiteralPath $Config -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($local.ryzen_ai_version -ne '1.9.0') { throw 'Ryzen AI 1.9.0 is required; run setup.ps1 first.' }
@@ -62,6 +65,7 @@ try {
     $arguments = @('-B', '-m', 'pplx_decider_npu.server', '--config', "`"$Config`"", '--port', $portNumber,
                    '--parts', "`"$PartsPath`"")
     if ($StandardAttention) { $arguments += '--standard-attention' }
+    if ($FastPrefill) { $arguments += '--fast-prefill' }
     if ($PartialFusion) {
         $env:RYZENAI_EP_ASYNC = '0'
         $arguments += '--partial-fusion'

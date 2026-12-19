@@ -63,7 +63,7 @@ def rewrite(model):
     return model
 
 
-def prepare(path, options):
+def prepare(path, options, *, fast_prefill=False):
     import onnx
 
     if not LIBRARY.is_file():
@@ -71,7 +71,15 @@ def prepare(path, options):
             "Missing bundled pplx_gqa.dll. Restore it, run tools/build_attention.py "
             "or select -StandardAttention (tiled_attention=False)."
         )
-    model = rewrite(onnx.load(str(path), load_external_data=False))
+    model = onnx.load(str(path), load_external_data=False)
+    if fast_prefill:
+        from .fast_prefill import validate_graph, fuse_gates, measure, select_readout
+
+        validate_graph(model)
+    rewrite(model)
+    if fast_prefill:
+        fuse_gates(model, measure(options))
+        select_readout(model)
     options.add_session_config_entry("session.model_external_initializers_file_folder_path", str(path.parent))
     # Keep the library location independent of user-selected parts and working directory.
     options.register_custom_ops_library(str(LIBRARY))

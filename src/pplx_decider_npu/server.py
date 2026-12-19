@@ -64,6 +64,7 @@ def main():
     p.add_argument("--parts", type=Path, help="Use another parts folder for this server process")
     p.add_argument("--standard-attention", action="store_true", help="Use the original CPU GroupQueryAttention")
     p.add_argument("--partial-fusion", action="store_true", help="Experimental language graph with known mismatches")
+    p.add_argument("--fast-prefill", action="store_true", help="Parallel CPU gates and final-layer marker queries")
     p.add_argument("--max-pixels", type=int, help="Override the checkpoint's image area limit")
     p.add_argument("--port", type=int, default=8742); a = p.parse_args()
     cfg = json.loads(a.config.read_text(encoding="utf-8-sig"))
@@ -73,6 +74,7 @@ def main():
         decider = NpuDecider.from_pretrained(
             cfg["model_path"], parts=a.parts or cfg["parts_path"], deployment=cfg["deployment"],
             tiled_attention=not a.standard_attention, partial_fusion=a.partial_fusion, max_pixels=a.max_pixels,
+            fast_prefill=a.fast_prefill,
         )
         decider.warmup()
         server = HTTPServer(("127.0.0.1", a.port), handler_for(decider))
