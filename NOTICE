@@ -9,14 +9,14 @@ The prebuilt NPU parts are available at https://huggingface.co/Tomoali/pplx-deci
 
 | Source | Revision | License | Used for | Redistribution |
 |---|---|---|---|---|
-| perplexity-ai/pplx-decider-flash-v1.2 | 281b36bf3a1107754a1c9ad5ae30851ac83579c3 | Apache-2.0 (LICENSE-Apache-2.0.txt) | Language model weights, vision encoder weights, token embeddings, readout, tokenizer, chat template and the request protocol code (`source/src/pplx_decider/protocol.py`, `types.py`) | Setup downloads the official checkpoint from Perplexity and the converted language and vision models from Hugging Face. The conversion scripts reproduce the parts locally. |
+| perplexity-ai/pplx-decider-flash-v1.2 | 281b36bf3a1107754a1c9ad5ae30851ac83579c3 | Apache-2.0 (LICENSE-Apache-2.0.txt) | Language model weights, vision encoder weights, token embeddings, readout, tokenizer, chat template and the request protocol code (`source/src/pplx_decider/protocol.py`, `types.py`) | Setup downloads supporting files from Perplexity and the standalone embedding and converted models from Hugging Face. The conversion scripts reproduce the parts locally. |
 | amd/Qwen3.5_4B_rai_1.9.0_npu | ec5cc3c1c09aab8fd35e5acf75f49d887413ca41 | AMD's modifications under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. Base model under the Apache License 2.0. | Source vision.onnx graph for the NPU vision encoder | The Hugging Face model includes the converted vision encoder and AMD's notice (LICENSE-AMD). Local conversion downloads the original graph. |
 | Microsoft ONNX Runtime GenAI (PyPI onnxruntime-genai) | 0.14.1 | MIT | CPU model builder for ONNX int4 export | Installed separately in the conversion environment; no builder source or wheel is bundled. |
 | Microsoft ONNX Runtime C++ API | 1.30.0 | MIT (src/pplx_decider_npu/bin/win_amd64/LICENSE-onnxruntime.txt) | C++ headers for the bundled CPU attention and gate operators | The repository includes the compiled operators and their source. The SDK supplies the runtime. |
 | AMD Ryzen AI Software | 1.9.0 | AMD's license | model_generate and onnx_utils for conversion. ONNX Runtime with the Ryzen AI execution provider, PyTorch and Transformers for inference | Install the SDK from AMD. Conversion patches apply only in child processes. The SDK binaries remain on the user's machine. |
 | tomhda/h2o-lightning-4b-ryzen-ai-npu | | MIT | Ryzen AI 1.9.0 conversion patch, runtime file selection, machine-path check, chunked k_quant and BF16 gate lookup | The port adapts the scripts and CPU gate kernel under the MIT License (LICENSE). |
 
-By default setup obtains every file of perplexity-ai/pplx-decider-flash-v1.2 at the pinned revision, unmodified. The port imports the official `protocol.py` from that folder for request validation, prompts, image preprocessing, question splitting and answers.
+Default setup skips the original weight shards. The separate runtime/model.safetensors contains only the original BF16 token embedding tensor, copied byte for byte with a new single-entry index. Full checkpoint setup downloads the original files at the pinned revision. The port imports the official `protocol.py` from that folder for request validation, prompts, image preprocessing, question splitting and answers.
 
 ## Changes in the NPU parts
 

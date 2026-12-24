@@ -2,7 +2,7 @@
 
 AMD Ryzen AI NPU (XDNA 2) port of [perplexity-ai/pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2), Perplexity's 4B decision model for typed questions (choice, yes/no and score) about text and images. It takes the official request format on Windows, through a Python class with the official `decide` and `logits` methods and through a local HTTP server. The language model and the vision encoder run on the NPU with Ryzen AI Software 1.9.0; the attention of the eight full-attention layers runs on the CPU.
 
-This repository contains the runtime, a prebuilt Windows x64 DLL for CPU attention and optional parallel gates, and conversion scripts. `setup.ps1` downloads the official checkpoint and the [ready-to-use NPU model files](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) from Hugging Face.
+This repository contains the runtime, a prebuilt Windows x64 DLL for CPU attention and optional parallel gates, and conversion scripts. `setup.ps1` installs **3.96 GB** of model files by default, including the [ready-to-use NPU graphs](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) from Hugging Face.
 
 ## What runs where
 
@@ -34,7 +34,7 @@ The features of the last eight images are kept, keyed by the SHA256 of the pixel
 ## Install
 
 - [Ryzen AI Software 1.9.0 and its NPU driver](https://ryzenai.docs.amd.com/en/latest/inst.html). The installer creates a Python venv, whose default location is `C:\Program Files\RyzenAI\ryzen-ai-1.9.0`. The server and the Python class run in that venv.
-- About 12 GB of SSD space for model files, plus temporary download space. See [Disk](#disk).
+- About 4 GB of SSD space for inference files, plus temporary download space. See [Disk](#disk).
 
 Extract the [Windows x64 ZIP](https://github.com/tomhda/pplx-decider-flash-v1.2-ryzen-ai-npu/releases/latest) or clone the repository. Run setup in PowerShell from that folder.
 
@@ -44,25 +44,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 
 Setup checks the SDK venv and deployment folder, downloads the following two pinned revisions, and writes `configs/local.json`. It uses the installed SDK environment as it is. You can then [start the server](#start-the-server).
 
-1. The [official checkpoint](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) goes in `models/pplx-decider-flash-v1.2`. The runtime uses the tokenizer, request protocol, token embeddings and readout. Two entries in the published manifest are stale. `configs/example.json` pins the corrected sizes and SHA256 values for `README.md` and `tokenizer.json`.
-2. The [converted language model and vision encoder](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) go in `parts/`. Setup checks the manifest against its pinned SHA256 and verifies each runtime file before installation. It reuses existing parts after checking their own manifest, including local conversions.
+1. The compact model in `models/pplx-decider-flash-v1.2-npu-runtime` combines the tokenizer, request protocol, configuration and readout from [Perplexity](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) with the [standalone BF16 embedding and its index](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu/tree/main/runtime). Setup skips both original weight shards. The embedding tensor is a byte-for-byte copy of `language_model.embed_tokens.weight` (248,320 × 2,560).
+2. The [converted language model and vision encoder](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) go in `parts/`. Setup verifies the pinned manifest and file hashes. Existing parts, including local conversions, are verified against their own manifest and reused.
 
-Conda and the conversion tools are only needed for [building the parts yourself](#conversion).
+`configs/example.json` pins the compact files and the upstream release manifest, including corrected hashes for two stale entries (`README.md` and `tokenizer.json`). The original manifest describes the **full** checkpoint. For compact installs, setup checks the standalone embedding and index in place of the original shards and index.
 
 | Option of `setup.ps1` | Effect |
 |---|---|
-| `-ModelPath`, `-PartsPath` | Folders for the official model and the parts. An existing model folder is checked and completed |
+| `-ModelPath`, `-PartsPath` | Choose model and parts folders. A verified compact or full model can be reused offline with existing parts |
 | `-RyzenPython`, `-Deployment` | The SDK venv's `Scripts\python.exe` and the SDK's `deployment` folder in another location |
-| `-WithConvert` | Prepare the conversion environment and skip downloading NPU parts. Existing parts are checked and kept |
+| `-FullModel` | Download the full Perplexity checkpoint to `models/pplx-decider-flash-v1.2` and install or reuse the NPU parts |
+| `-WithConvert` | Use the full checkpoint, prepare the conversion environment and skip downloading NPU parts. Existing parts are checked and kept |
+
+### Upgrading an existing install
+
+Existing configurations keep working. To use less disk space, run the new `setup.ps1` with the default model path and reuse your `parts` folder (pass `-PartsPath` if it is elsewhere). Allow 1.30 GB plus temporary space for the new folder. Check `configs/local.json` and try a request before archiving the old checkpoint. Setup never removes it. Keep the full checkpoint for [conversion](#conversion) or the official BF16 CPU reference. To keep using it for inference, pass its folder to `-ModelPath`.
 
 ### Disk
 
-| | Size |
+| Files | Size |
 |---|---:|
-| Official model (perplexity-ai/pplx-decider-flash-v1.2) | 9.10 GB |
+| Compact model, including the BF16 embedding | 1.29 GB |
 | [NPU parts](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu/tree/main) | 2.66 GB |
-| Total for inference | 11.76 GB |
+| **Default total for inference** | **3.96 GB** |
+| Full checkpoint and NPU parts (`-FullModel`) | 11.76 GB |
 | Optional conversion environment | 1.15 GB |
+
+Totals use unrounded byte counts in decimal GB. The compact install saves 7.81 GB (66%) on disk. The NPU graphs and inference settings are unchanged.
+
+On a Ryzen AI 7 PRO 350, we tested a fresh compact install with 84 questions in each mode (standard and fast prefill). The sample included 12 text questions and 12 questions per screenshot on four 1280×800 and two 1920×1080 screens. All responses, logits and probabilities matched the [recorded full-checkpoint NPU results](docs/fast-prefill.csv) for the corresponding mode (`reverse` rows). This measures output agreement, not task accuracy.
+
+A separate synthetic 4,526-token request split into two sequences and produced identical results in both compact modes. That split test had no full-checkpoint baseline.
 
 When rebuilding locally, the repository folder takes up to 19.1 GB during conversion and 13.1 GB afterwards. Allow about 2.1 GB of additional temporary space if you also build the experimental graph. Only 1.56 MB of additional files remain.
 
@@ -136,7 +148,7 @@ logits = decider.logits([request])
 
 | Argument of `from_pretrained` | Default | |
 |---|---|---|
-| `checkpoint` | | The folder of the official model |
+| `checkpoint` | | The compact model folder or the full official checkpoint |
 | `parts` | | The folder that holds `language-npu` and `vision-npu` |
 | `deployment` | `C:\Program Files\RyzenAI\1.9.0\deployment` | The SDK's `deployment` folder |
 | `max_length` | 4,096 | Tokens per sequence, 1 to 4,096 |
@@ -334,6 +346,6 @@ $sdk = (Get-Content .\configs\local.json -Raw | ConvertFrom-Json).ryzen_python
 
 ## License
 
-The scripts and custom CPU kernel use the MIT License ([LICENSE](LICENSE)). The [NPU parts on Hugging Face](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) and local builds derive from perplexity-ai/pplx-decider-flash-v1.2 under the Apache License 2.0, which derives from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder also derives from AMD's Qwen3.5 export; AMD's modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The Apache text is in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt). The official model files, including the request protocol code that this port imports, are downloaded from Perplexity.
+The scripts and custom CPU kernel use the MIT License ([LICENSE](LICENSE)). The [NPU parts on Hugging Face](https://huggingface.co/Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu) and local builds derive from perplexity-ai/pplx-decider-flash-v1.2 under the Apache License 2.0, which derives from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder also derives from AMD's Qwen3.5 export; AMD's modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The Apache text is in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt). Setup downloads the official request protocol and supporting files from Perplexity. The NPU repository also distributes the original BF16 embedding in a separate file.
 
 This port is unofficial. See [NOTICE](NOTICE) for sources and licenses. AMD and Ryzen are trademarks of Advanced Micro Devices, Inc.

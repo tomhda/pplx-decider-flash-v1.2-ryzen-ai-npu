@@ -3,7 +3,17 @@
   "model_repo": "perplexity-ai/pplx-decider-flash-v1.2",
   "model_revision": "281b36bf3a1107754a1c9ad5ae30851ac83579c3",
   "parts_repo": "Tomoali/pplx-decider-flash-v1.2-ryzen-ai-npu",
-  "parts_revision": "a4d4f8a24d07eeadd3654d39e98065b4fd532eec",
+  "parts_revision": "ad0d982148a8434a4c1247c4e060d5bc65c4a265",
+  "runtime_files": {
+    "model.safetensors": {
+      "bytes": 1271398552,
+      "sha256": "38a7485cf73e07bfd1d2bec735658ca979316a55cd54f582757bd09ec7c9c9d9"
+    },
+    "model.safetensors.index.json": {
+      "bytes": 144,
+      "sha256": "3daed294450cf58a5bfb60c2b123b2a2f31b2ccecf5bb99d738f7f7de5bf0f7e"
+    }
+  },
   "parts_manifest_sha256": "029fa3b08014072fbb37eb3dda080b8589babbdb51979846ef705877684cacb4",
   "vision_source_repo": "amd/Qwen3.5_4B_rai_1.9.0_npu",
   "vision_source_revision": "ec5cc3c1c09aab8fd35e5acf75f49d887413ca41",

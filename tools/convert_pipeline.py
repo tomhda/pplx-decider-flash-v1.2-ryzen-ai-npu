@@ -33,6 +33,9 @@ def main():
             if installed(out):
                 print("Verified existing partial fusion files. No conversion needed.")
                 return
+    if not a.language_export and (Path(cfg["model_path"]) / "model.safetensors").is_file():
+        raise ValueError("Conversion requires the full checkpoint. Run setup.ps1 -WithConvert "
+                         "or pass -ModelPath pointing to the full model.")
     out.mkdir(parents=True, exist_ok=extend)
     logs = ROOT / "logs" / ("convert-" + time.strftime("%Y%m%d-%H%M%S")); logs.mkdir(parents=True)
     env = dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", KMP_BLOCKTIME="0")

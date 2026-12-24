@@ -158,6 +158,20 @@ class SharedPartsTest(unittest.TestCase):
 
 
 class ConversionPlanTest(unittest.TestCase):
+    def test_compact_model_fails_before_export_or_download(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "cfg.json"
+            config.write_text(json.dumps(dict(model_path=str(root))))
+            (root / "model.safetensors").touch()
+            out = root / "parts"
+            with patch.object(sys, "argv", ["convert", "--config", str(config), "--out", str(out)]), \
+                    patch.object(convert_pipeline, "vision_source") as source:
+                with self.assertRaisesRegex(ValueError, "full checkpoint"):
+                    convert_pipeline.main()
+                source.assert_not_called()
+            self.assertFalse(out.exists())
+
     def run_plan(self, extend):
         stages = {}
         with TemporaryDirectory() as tmp:
